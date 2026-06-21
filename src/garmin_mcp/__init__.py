@@ -304,7 +304,30 @@ def main():
     activity_analysis.configure(garmin_client)
 
     # Create the MCP app, wrapped so the env-var filter can drop tools
-    app = _ToolFilter(FastMCP("Garmin Connect v1.0"), enabled_tools, disabled_tools)
+    transport = os.environ.get("MCP_TRANSPORT", "stdio")
+    server_url = os.environ.get("GARMIN_MCP_SERVER_URL", "http://localhost:8080")
+
+    if transport == "streamable-http":
+        from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions
+        from garmin_mcp.oauth import PersonalOAuthProvider
+        oauth = PersonalOAuthProvider(server_url)
+        fastmcp = FastMCP(
+            "Garmin Connect v1.0",
+            host=os.environ.get("FASTMCP_HOST", "0.0.0.0"),
+            port=int(os.environ.get("FASTMCP_PORT", "8080")),
+            streamable_http_path="/",
+            auth=AuthSettings(
+                issuer_url=server_url,
+                resource_server_url=server_url,
+                client_registration_options=ClientRegistrationOptions(enabled=True),
+            ),
+            auth_server_provider=oauth,
+        )
+    else:
+        fastmcp = FastMCP("Garmin Connect v1.0")
+        oauth = None
+
+    app = _ToolFilter(fastmcp, enabled_tools, disabled_tools)
     if enabled_tools:
         print(f"Tool filter: allowlist of {len(enabled_tools)} tool(s).", file=sys.stderr)
     elif disabled_tools:
@@ -339,7 +362,66 @@ def main():
         )
 
     # Run the MCP server
-    app.run()
+    if transport == "streamable-http":
+        import anyio
+        import uvicorn
+        from starlette.requests import Request
+        from starlette.responses import HTMLResponse, RedirectResponse
+        from urllib.parse import urlencode
+        from garmin_mcp.oauth import _APPROVE_HTML
+
+        api_key = os.environ.get("GARMIN_MCP_API_KEY", "")
+
+        @fastmcp.custom_route("/approve", methods=["GET", "POST"])
+        async def approve(request: Request):
+            def render(params, error=""):
+                return HTMLResponse(_APPROVE_HTML.format(
+                    client_id=params.get("client_id", ""),
+                    redirect_uri=params.get("redirect_uri", ""),
+                    redirect_uri_provided_explicitly=params.get("redirect_uri_provided_explicitly", "True"),
+                    state=params.get("state", ""),
+                    code_challenge=params.get("code_challenge", ""),
+                    code_challenge_method=params.get("code_challenge_method", "S256"),
+                    scopes=params.get("scopes", ""),
+                    error=f'<p class="error">{error}</p>' if error else "",
+                ))
+
+            if request.method == "GET":
+                return render(dict(request.query_params))
+
+            form = await request.form()
+            if form.get("action") != "approve":
+                return HTMLResponse("<p>Access denied.</p>", status_code=403)
+
+            if form.get("secret", "") != api_key:
+                return render(dict(form), error="Incorrect password.")
+
+            code = oauth.create_auth_code(
+                client_id=form["client_id"],
+                redirect_uri=form["redirect_uri"],
+                redirect_uri_provided_explicitly=form.get("redirect_uri_provided_explicitly", "True"),
+                code_challenge=form.get("code_challenge", ""),
+                code_challenge_method=form.get("code_challenge_method", "S256"),
+                scopes=form.get("scopes", "").split(),
+            )
+            redirect_uri = form["redirect_uri"]
+            sep = "&" if "?" in redirect_uri else "?"
+            params = urlencode({"code": code, "state": form.get("state", "")})
+            return RedirectResponse(f"{redirect_uri}{sep}{params}", status_code=302)
+
+        async def _serve():
+            config = uvicorn.Config(
+                fastmcp.streamable_http_app(),
+                host=os.environ.get("FASTMCP_HOST", "0.0.0.0"),
+                port=int(os.environ.get("FASTMCP_PORT", "8080")),
+                log_level="info",
+                timeout_keep_alive=int(os.environ.get("UVICORN_TIMEOUT_KEEP_ALIVE", "300")),
+            )
+            await uvicorn.Server(config).serve()
+
+        anyio.run(_serve)
+    else:
+        app.run()
 
 
 if __name__ == "__main__":
